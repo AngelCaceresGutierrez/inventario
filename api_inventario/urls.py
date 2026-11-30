@@ -18,6 +18,7 @@ urlpatterns = [
 
     #Venta libre + lectura de nota por foto
     path('crear_venta_libre/', views.crear_venta_libre, name='crear_venta_libre'),
+    path('editar_venta_libre/', views.editar_venta_libre, name='editar_venta_libre'),
     path('guardar_correccion/', views.guardar_correccion, name='guardar_correccion'),
     path('leer_nota/', views.leer_nota, name='leer_nota'),
 

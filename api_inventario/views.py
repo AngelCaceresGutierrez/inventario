@@ -396,6 +396,7 @@ def totales_vendidos_por_dia(request):
                     'tipo': RESUMEN_TIPOS_POR_ID.get(prod['pro_tipo_id'], RESUMEN_SIN_TIPO),
                     # La tabla ventas no registra método de pago: cuenta como el valor por defecto.
                     'metodo_pago': METODO_PAGO_POR_DEFECTO,
+                    'id_venta_libre': None,  # solo las ventas libres son editables
                 })
 
                 # Distribuir por tipo de producto
@@ -420,7 +421,7 @@ def totales_vendidos_por_dia(request):
     libres = VentasLibres.objects.filter(vl_fecha_registro__gte=inicio, vl_fecha_registro__lt=fin)
     if puesto_val is not None:
         libres = libres.filter(vl_puesto = puesto_val)
-    libres = list(libres.values('vl_nombre', 'vl_valor', 'vl_puesto', 'vl_metodo_pago'))
+    libres = list(libres.values('vl_id', 'vl_nombre', 'vl_valor', 'vl_puesto', 'vl_metodo_pago'))
 
     total_vendido += sum(l['vl_valor'] for l in libres)
 
@@ -443,6 +444,7 @@ def totales_vendidos_por_dia(request):
             'precio_total': lib['vl_valor'],
             'tipo': _tipo_venta_libre(texto, tipo_id_asociado, tipos_id_por_nombre),
             'metodo_pago': lib['vl_metodo_pago'],
+            'id_venta_libre': lib['vl_id'],
         })
 
     por_tipo = {tipo: 0 for tipo in (*RESUMEN_TIPOS_POR_ID.values(), RESUMEN_SIN_TIPO)}
@@ -584,26 +586,9 @@ def crear_venta_libre(request):
                     vl_metodo_pago=metodo_pago,
                 )
                 # Asociación texto→producto: información aparte, el nombre libre no cambia.
-                normalizado = _normalizar_texto(item['nombre'])
-                if AsociacionProducto.objects.filter(ap_texto__iexact=normalizado).exists():
-                    continue  # ya aprendido, nada más que hacer
-                match = _mejor_match_producto(item['nombre'])
-                if match is not None:
-                    AsociacionProducto.objects.update_or_create(
-                        ap_texto=normalizado,
-                        defaults={'ap_producto_id': match, 'ap_automatica': True, 'ap_fecha': ahora},
-                    )
-                    PendienteProducto.objects.filter(pp_texto__iexact=normalizado).delete()
-                    auto += 1
-                else:
-                    fila, creado = PendienteProducto.objects.get_or_create(
-                        pp_texto=normalizado, defaults={'pp_veces': 1, 'pp_fecha_ultimo': ahora},
-                    )
-                    if not creado:
-                        PendienteProducto.objects.filter(pp_id=fila.pp_id).update(
-                            pp_veces=F('pp_veces') + 1, pp_fecha_ultimo=ahora,
-                        )
-                    pendientes += 1
+                resultado = _aprender_texto(item['nombre'], ahora)
+                auto += resultado == 'auto'
+                pendientes += resultado == 'pendiente'
     except Exception:
         traceback.print_exc()
         return Response({'error': 'Error al crear venta libre', 'codigo': 'ERROR_BD'}, status=500)
@@ -613,6 +598,70 @@ def crear_venta_libre(request):
         'ventas_creadas': len(items),
         'asociaciones': {'auto': auto, 'pendientes': pendientes},
     }, status=200)
+
+
+def _aprender_texto(nombre, ahora):
+    """Aprendizaje texto→producto de un nombre libre: 'auto' si se asoció por
+    similitud, 'pendiente' si quedó en pendientes, None si ya estaba asociado."""
+    normalizado = _normalizar_texto(nombre)
+    if AsociacionProducto.objects.filter(ap_texto__iexact=normalizado).exists():
+        return None
+    match = _mejor_match_producto(nombre)
+    if match is not None:
+        AsociacionProducto.objects.update_or_create(
+            ap_texto=normalizado,
+            defaults={'ap_producto_id': match, 'ap_automatica': True, 'ap_fecha': ahora},
+        )
+        PendienteProducto.objects.filter(pp_texto__iexact=normalizado).delete()
+        return 'auto'
+    fila, creado = PendienteProducto.objects.get_or_create(
+        pp_texto=normalizado, defaults={'pp_veces': 1, 'pp_fecha_ultimo': ahora},
+    )
+    if not creado:
+        PendienteProducto.objects.filter(pp_id=fila.pp_id).update(
+            pp_veces=F('pp_veces') + 1, pp_fecha_ultimo=ahora,
+        )
+    return 'pendiente'
+
+
+@api_view(['POST'])
+def editar_venta_libre(request):
+    """Corrige nombre, valor y método de pago de una venta libre. No toca fecha
+    ni puesto. Si el nombre normalizado cambia, el texto nuevo pasa por el mismo
+    aprendizaje que al crear; el pendiente del texto viejo no se descuenta."""
+    if not isinstance(request.data, dict):
+        return _respuesta_invalido('Cuerpo inválido: se espera un objeto JSON')
+    vl_id = request.data.get('id')
+    nombre = request.data.get('nombre')
+    valor = request.data.get('valor')
+    metodo_pago = request.data.get('metodo_pago')
+
+    if not _entero_no_negativo(vl_id) or not (0 < vl_id <= VALOR_MAXIMO_INT4):
+        return _respuesta_invalido(f'Id requerido: entero mayor a 0 (máximo {VALOR_MAXIMO_INT4})')
+    if not _texto_valido(nombre):
+        return _respuesta_invalido('Nombre requerido (texto, máximo 100 caracteres)')
+    if not _entero_no_negativo(valor) or not (0 < valor <= VALOR_MAXIMO_INT4):
+        return _respuesta_invalido(f'Valor requerido: entero mayor a 0 (máximo {VALOR_MAXIMO_INT4})')
+    if metodo_pago not in METODOS_PAGO:
+        return _respuesta_invalido('Método de pago inválido: debe ser efectivo, tarjeta o transferencia')
+
+    nombre = nombre.strip()
+    try:
+        with transaction.atomic():
+            # Bloquea la fila: dos ediciones concurrentes no comparan contra un nombre ya obsoleto.
+            nombre_anterior = VentasLibres.objects.select_for_update().filter(vl_id=vl_id).values_list('vl_nombre', flat=True).first()
+            if nombre_anterior is None:
+                return Response({'error': 'Venta libre no encontrada', 'codigo': 'VENTA_NO_ENCONTRADA'}, status=404)
+            VentasLibres.objects.filter(vl_id=vl_id).update(vl_nombre=nombre, vl_valor=valor, vl_metodo_pago=metodo_pago)
+            if _normalizar_texto(nombre) != _normalizar_texto(nombre_anterior):
+                _aprender_texto(nombre, _ahora_utc())
+    except Exception:
+        traceback.print_exc()
+        return Response({'error': 'Error al editar venta libre', 'codigo': 'ERROR_BD'}, status=500)
+
+    return Response({'respuesta': {
+        'id_venta_libre': vl_id, 'producto': nombre, 'precio': valor, 'metodo_pago': metodo_pago,
+    }}, status=200)
 
 
 # ---------------------------------------------------------------------------

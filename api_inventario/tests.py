@@ -489,13 +489,13 @@ class TotalesPorDiaTipoYMetodoPagoTests(TestCase):
 
     def test_claves_existentes_del_item_no_cambian(self):
         self._venta(self.polera, cantidad=2)
-        self._libre('romy', 700, 'tarjeta')
+        romy = self._libre('romy', 700, 'tarjeta')
 
         self.assertEqual(self._totales()['productos'], [
             {'cantidad': 2, 'producto': 'Polera', 'precio': 1000, 'precio_total': 2000,
-             'tipo': 'Ropa', 'metodo_pago': 'efectivo'},
+             'tipo': 'Ropa', 'metodo_pago': 'efectivo', 'id_venta_libre': None},
             {'cantidad': 1, 'producto': 'romy', 'precio': 700, 'precio_total': 700,
-             'tipo': 'Sin tipo', 'metodo_pago': 'tarjeta'},
+             'tipo': 'Sin tipo', 'metodo_pago': 'tarjeta', 'id_venta_libre': romy.vl_id},
         ])
 
     def test_totales_no_cambian(self):
@@ -718,6 +718,247 @@ class CrearVentaLibreTests(TestCase):
         self.assertEqual(VentasLibres.objects.count(), 3)
         self.assertEqual(AsociacionProducto.objects.get().ap_producto_id, self.polera.pro_id)
         self.assertEqual(PendienteProducto.objects.count(), 2)
+
+
+class EditarVentaLibreTests(TestCase):
+    def setUp(self):
+        self.libre = VentasLibres.objects.create(
+            vl_nombre='gasa', vl_valor=500, vl_fecha_registro=MOMENTO, vl_puesto=2, vl_metodo_pago='efectivo',
+        )
+        self.validos = {'id': self.libre.vl_id, 'nombre': '  Gasa grande ', 'valor': 1500, 'metodo_pago': 'tarjeta'}
+
+    def _editar(self, **cambios):
+        return self.client.post(
+            reverse('editar_venta_libre'), {**self.validos, **cambios}, content_type='application/json',
+        )
+
+    def _assert_sin_cambios(self):
+        self.libre.refresh_from_db()
+        self.assertEqual((self.libre.vl_nombre, self.libre.vl_valor, self.libre.vl_metodo_pago), ('gasa', 500, 'efectivo'))
+
+    def test_edita_nombre_valor_y_metodo_sin_tocar_fecha_ni_puesto(self):
+        respuesta = self._editar()
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json(), {'respuesta': {
+            'id_venta_libre': self.libre.vl_id, 'producto': 'Gasa grande', 'precio': 1500, 'metodo_pago': 'tarjeta',
+        }})
+        self.libre.refresh_from_db()
+        self.assertEqual(
+            (self.libre.vl_nombre, self.libre.vl_valor, self.libre.vl_metodo_pago, self.libre.vl_fecha_registro, self.libre.vl_puesto),
+            ('Gasa grande', 1500, 'tarjeta', MOMENTO, 2),
+        )
+
+    def test_payload_invalido_responde_400_sin_modificar(self):
+        casos = {
+            'id ausente': {'id': None}, 'id cero': {'id': 0}, 'id texto': {'id': '1'}, 'id bool': {'id': True},
+            'id sobre int4': {'id': 2147483648},
+            'nombre vacio': {'nombre': '   '}, 'nombre largo': {'nombre': 'x' * 101}, 'nombre no texto': {'nombre': 5},
+            'valor cero': {'valor': 0}, 'valor negativo': {'valor': -1}, 'valor decimal': {'valor': 10.5},
+            'valor texto': {'valor': '100'}, 'valor bool': {'valor': True}, 'valor sobre int4': {'valor': 2147483648},
+            'metodo invalido': {'metodo_pago': 'cheque'}, 'metodo ausente': {'metodo_pago': None},
+        }
+        for caso, cambios in casos.items():
+            with self.subTest(caso=caso):
+                respuesta = self._editar(**cambios)
+
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertEqual(respuesta.json()['codigo'], 'PAYLOAD_INVALIDO')
+                self._assert_sin_cambios()
+
+    def test_cuerpo_que_no_es_objeto_responde_400(self):
+        respuesta = self.client.post(reverse('editar_venta_libre'), [], content_type='application/json')
+
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertEqual(respuesta.json()['codigo'], 'PAYLOAD_INVALIDO')
+        self._assert_sin_cambios()
+
+    def test_renombrar_a_texto_nuevo_sin_asociacion_lo_deja_pendiente(self):
+        self._editar(nombre='curita')
+        self.assertEqual(PendienteProducto.objects.get(pp_texto='curita').pp_veces, 1)
+
+        self._editar(nombre='gasa')
+        self._editar(nombre='  CURITA ')
+
+        self.assertEqual(PendienteProducto.objects.get(pp_texto='curita').pp_veces, 2)
+
+    def test_mismo_nombre_normalizado_no_toca_el_aprendizaje(self):
+        self.assertEqual(self._editar(nombre='  GÁSA ').status_code, 200)
+
+        self.assertEqual(PendienteProducto.objects.count(), 0)
+        self.assertEqual(AsociacionProducto.objects.count(), 0)
+
+    def test_id_inexistente_responde_404(self):
+        respuesta = self._editar(id=self.libre.vl_id + 1)
+
+        self.assertEqual(respuesta.status_code, 404)
+        self.assertEqual(respuesta.json()['codigo'], 'VENTA_NO_ENCONTRADA')
+        self._assert_sin_cambios()
+
+    def test_totales_por_dia_expone_id_venta_libre_solo_en_libres(self):
+        producto = Productos.objects.create(pro_nombre='Polera', pro_precio=1000)
+        Ventas.objects.create(ven_fecha_registro=MOMENTO, ven_productos=f'{producto.pro_id}_1', ven_monto_total=1000, ven_puesto=1)
+
+        respuesta = self.client.get(reverse('totales_vendidos_por_dia'), {'fecha': FECHA})
+
+        ids = {item['producto']: item['id_venta_libre'] for item in respuesta.json()['respuesta']['productos']}
+        self.assertEqual(ids, {'Polera': None, 'gasa': self.libre.vl_id})
+
+
+class EditarVentaLibreBordesQATests(TestCase):
+    """QA: límites, rollback, aislamiento y reflejo en totales/resumen de la edición."""
+
+    def setUp(self):
+        self.libre = VentasLibres.objects.create(
+            vl_nombre='gasa', vl_valor=500, vl_fecha_registro=MOMENTO, vl_puesto=1, vl_metodo_pago='efectivo',
+        )
+        self.otra = VentasLibres.objects.create(
+            vl_nombre='curita', vl_valor=800, vl_fecha_registro=MOMENTO, vl_puesto=1, vl_metodo_pago='efectivo',
+        )
+        self.validos = {'id': self.libre.vl_id, 'nombre': 'gasa', 'valor': 500, 'metodo_pago': 'efectivo'}
+
+    def _post(self, cuerpo):
+        return self.client.post(reverse('editar_venta_libre'), cuerpo, content_type='application/json')
+
+    def _editar(self, **cambios):
+        return self._post({**self.validos, **cambios})
+
+    def _fila(self, venta):
+        venta.refresh_from_db()
+        return (venta.vl_nombre, venta.vl_valor, venta.vl_metodo_pago)
+
+    def test_limites_validos_se_aceptan(self):
+        casos = {
+            'valor minimo 1': ({'valor': 1}, ('gasa', 1, 'efectivo')),
+            'valor maximo int4': ({'valor': 2147483647}, ('gasa', 2147483647, 'efectivo')),
+            'nombre de 100': ({'nombre': 'n' * 100}, ('n' * 100, 500, 'efectivo')),
+            'nombre de 100 con espacios alrededor': ({'nombre': '  ' + 'm' * 100 + '  '}, ('m' * 100, 500, 'efectivo')),
+            'transferencia': ({'metodo_pago': 'transferencia'}, ('gasa', 500, 'transferencia')),
+        }
+        for caso, (cambios, esperado) in casos.items():
+            with self.subTest(caso=caso):
+                self.assertEqual(self._editar(**cambios).status_code, 200)
+                self.assertEqual(self._fila(self.libre), esperado)
+
+    def test_mas_payloads_invalidos_responden_400_sin_modificar(self):
+        casos = {
+            'id negativo': {'id': -1}, 'id decimal entero': {'id': float(self.libre.vl_id)},
+            'id lista': {'id': [self.libre.vl_id]}, 'nombre null': {'nombre': None},
+            'nombre lista': {'nombre': ['gasa']}, 'valor null': {'valor': None}, 'valor 1.0': {'valor': 1.0},
+            'metodo en mayusculas': {'metodo_pago': 'Tarjeta'}, 'metodo con espacios': {'metodo_pago': ' tarjeta'},
+        }
+        for caso, cambios in casos.items():
+            with self.subTest(caso=caso):
+                respuesta = self._editar(**cambios)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertEqual(respuesta.json()['codigo'], 'PAYLOAD_INVALIDO')
+                self.assertEqual(self._fila(self.libre), ('gasa', 500, 'efectivo'))
+
+    def test_claves_ausentes_responden_400(self):
+        for clave in ('id', 'nombre', 'valor', 'metodo_pago'):
+            with self.subTest(clave=clave):
+                cuerpo = {k: v for k, v in self.validos.items() if k != clave}
+                self.assertEqual(self._post(cuerpo).status_code, 400)
+
+    def test_cuerpos_json_que_no_son_objeto_responden_400(self):
+        for cuerpo in ('null', '"texto"', '5', '[1, 2]'):
+            with self.subTest(cuerpo=cuerpo):
+                respuesta = self.client.post(reverse('editar_venta_libre'), cuerpo, content_type='application/json')
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertEqual(respuesta.json()['codigo'], 'PAYLOAD_INVALIDO')
+
+    def test_id_maximo_int4_inexistente_es_404_y_no_400(self):
+        respuesta = self._editar(id=2147483647)
+
+        self.assertEqual(respuesta.status_code, 404)
+        self.assertEqual(respuesta.json()['codigo'], 'VENTA_NO_ENCONTRADA')
+
+    def test_get_no_esta_permitido(self):
+        self.assertEqual(self.client.get(reverse('editar_venta_libre')).status_code, 405)
+
+    def test_solo_modifica_la_venta_indicada(self):
+        self._editar(nombre='gasa grande', valor=1500, metodo_pago='tarjeta')
+
+        self.assertEqual(self._fila(self.otra), ('curita', 800, 'efectivo'))
+
+    def test_misma_edicion_dos_veces_es_idempotente(self):
+        primera = self._editar(nombre='venda', valor=900, metodo_pago='tarjeta')
+        segunda = self._editar(nombre='venda', valor=900, metodo_pago='tarjeta')
+
+        self.assertEqual(primera.json(), segunda.json())
+        self.assertEqual(VentasLibres.objects.count(), 2)
+        self.assertEqual(PendienteProducto.objects.get(pp_texto='venda').pp_veces, 1)
+
+    @patch('api_inventario.views.traceback.print_exc')
+    def test_fallo_en_aprendizaje_revierte_la_edicion(self, _print_exc):
+        with patch('api_inventario.views._aprender_texto', side_effect=RuntimeError):
+            respuesta = self._editar(nombre='venda', valor=900, metodo_pago='tarjeta')
+
+        self.assertEqual(respuesta.status_code, 500)
+        self.assertEqual(respuesta.json()['codigo'], 'ERROR_BD')
+        self.assertEqual(self._fila(self.libre), ('gasa', 500, 'efectivo'))
+
+    def test_renombrar_a_texto_de_un_producto_crea_asociacion_automatica(self):
+        polera = Productos.objects.create(pro_nombre='Polera', pro_precio=9999)
+
+        self._editar(nombre='polera')
+
+        self.assertEqual(AsociacionProducto.objects.get(ap_texto='polera').ap_producto_id, polera.pro_id)
+        self.assertFalse(PendienteProducto.objects.exists())
+
+    def test_renombrar_a_texto_ya_asociado_no_crea_pendiente(self):
+        polera = Productos.objects.create(pro_nombre='Polera', pro_precio=9999)
+        AsociacionProducto.objects.create(ap_texto='polerita', ap_producto=polera, ap_fecha=MOMENTO)
+
+        self._editar(nombre='Polerita')
+
+        self.assertEqual(AsociacionProducto.objects.count(), 1)
+        self.assertFalse(PendienteProducto.objects.exists())
+
+    def test_totales_por_dia_reflejan_la_edicion(self):
+        self._editar(valor=1500, metodo_pago='tarjeta')
+
+        datos = self.client.get(reverse('totales_vendidos_por_dia'), {'fecha': FECHA, 'puesto': 1}).json()['respuesta']
+
+        self.assertEqual(datos['total_vendido'], 1500 + 800)
+        self.assertEqual(datos['por_metodo_pago'], {'efectivo': 800, 'tarjeta': 1500, 'transferencia': 0})
+        self.assertEqual(sum(datos['por_tipo'].values()), datos['total_vendido'])
+
+    def test_resumen_gerencia_refleja_la_edicion_sin_mover_dia_ni_dueno(self):
+        self._editar(valor=1500, metodo_pago='transferencia')
+
+        resumen = self.client.get(reverse('resumen_gerencia'), {'nivel': 'dia', 'fecha': FECHA}).json()
+
+        self.assertEqual(resumen['total'], 1500 + 800)
+        self.assertEqual(resumen['por_metodo_pago'], {'efectivo': 800, 'tarjeta': 0, 'transferencia': 1500})
+        self.assertEqual(resumen['por_dueno']['mireya'], 1500 + 800)
+
+
+class CrearVentaLibreRegresionQATests(TestCase):
+    """QA: el refactor a _aprender_texto no cambia los contadores de crear_venta_libre."""
+
+    def test_texto_ya_asociado_no_suma_ni_auto_ni_pendiente(self):
+        polera = Productos.objects.create(pro_nombre='Polera', pro_precio=9999)
+        AsociacionProducto.objects.create(ap_texto='polerita', ap_producto=polera, ap_fecha=MOMENTO)
+
+        respuesta = self.client.post(
+            reverse('crear_venta_libre'),
+            {'puesto': 1, 'items': [{'nombre': 'Polerita', 'valor': 100}, {'nombre': 'gasa', 'valor': 200}]},
+            content_type='application/json',
+        )
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json()['asociaciones'], {'auto': 0, 'pendientes': 1})
+        self.assertIsInstance(respuesta.json()['asociaciones']['auto'], int)
+
+    def test_mismo_texto_pendiente_repetido_suma_veces(self):
+        self.client.post(
+            reverse('crear_venta_libre'),
+            {'puesto': 1, 'items': [{'nombre': 'gasa', 'valor': 1}, {'nombre': ' GASA ', 'valor': 2}]},
+            content_type='application/json',
+        )
+
+        self.assertEqual(PendienteProducto.objects.get(pp_texto='gasa').pp_veces, 2)
 
 
 def _utc(*partes):
