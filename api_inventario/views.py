@@ -3,7 +3,7 @@ from django.conf import settings
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from .models import *
-from django.db.models import Q, F
+from django.db.models import Q, F, Max, Min
 from django.db import IntegrityError, transaction
 import calendar
 import difflib
@@ -668,7 +668,7 @@ def editar_venta_libre(request):
 # Asociación de ventas libres a productos (aprendizaje texto→producto)
 # ---------------------------------------------------------------------------
 
-UMBRAL_MATCH = 0.9
+UMBRAL_MATCH = 0.8
 
 
 def _normalizar_texto(s):
@@ -680,7 +680,7 @@ def _normalizar_texto(s):
 
 
 def _mejor_match_producto(nombre):
-    """Producto cuyo nombre normalizado es casi idéntico al texto (>= UMBRAL_MATCH),
+    """Producto cuyo nombre normalizado es muy parecido al texto (>= UMBRAL_MATCH),
     o None. Empate en el máximo o nada sobre el umbral → None (ambigüedad no adivina)."""
     objetivo = _normalizar_texto(nombre)
     mejor_id, mejor_score, empate = None, 0.0, False
@@ -694,14 +694,31 @@ def _mejor_match_producto(nombre):
     return None if empate else mejor_id
 
 
+def _rangos_precio_venta_libre():
+    """Texto normalizado → (mínimo, máximo) de vl_valor, en una sola consulta.
+    ponytail: recorre todos los nombres distintos del histórico (sin acentos no
+    se puede filtrar en BD); si crece demasiado, guardar el nombre normalizado."""
+    rangos = {}
+    filas = VentasLibres.objects.values('vl_nombre').annotate(minimo=Min('vl_valor'), maximo=Max('vl_valor'))
+    for f in filas:
+        texto = _normalizar_texto(f['vl_nombre'])
+        minimo, maximo = rangos.get(texto, (f['minimo'], f['maximo']))
+        rangos[texto] = (min(minimo, f['minimo']), max(maximo, f['maximo']))
+    return rangos
+
+
 @api_view(['GET'])
 def listar_pendientes(request):
-    """Textos de venta libre aún sin producto, más recientes primero."""
+    """Textos de venta libre aún sin producto, más recientes primero, con el rango
+    de precios a que se vendieron (null si ya no quedan ventas con ese texto)."""
+    rangos = _rangos_precio_venta_libre()
     filas = PendienteProducto.objects.order_by('-pp_fecha_ultimo').values('pp_texto', 'pp_veces', 'pp_fecha_ultimo')
     pendientes = [{
         'texto': f['pp_texto'],
         'veces': f['pp_veces'],
         'ultima': f['pp_fecha_ultimo'].strftime('%Y-%m-%d %H:%M'),
+        'precio_min': rangos.get(f['pp_texto'], (None, None))[0],
+        'precio_max': rangos.get(f['pp_texto'], (None, None))[1],
     } for f in filas]
     return Response({'pendientes': pendientes, 'total': len(pendientes)})
 

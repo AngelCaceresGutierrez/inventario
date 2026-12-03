@@ -1197,3 +1197,117 @@ class DiasEnHoraDeChileTests(TestCase):
         self.assertEqual(self._totales(fecha='2026-09-06')['total_vendido'], 10)
         self.assertEqual(self._buckets_con_ventas(self._resumen(nivel='dia', fecha='2026-09-06', zona='local')), {'1': 10})
         self.assertEqual(self._totales(fecha='2026-09-05')['total_vendido'], 1)
+
+
+class UmbralMatchTests(TestCase):
+    def _crear(self, nombre):
+        respuesta = self.client.post(
+            reverse('crear_venta_libre'), {'puesto': 1, 'items': [{'nombre': nombre, 'valor': 500}]},
+            content_type='application/json',
+        )
+        self.assertEqual(respuesta.status_code, 200)
+        return respuesta.json()['asociaciones']
+
+    def _assert_pendiente(self, nombre):
+        self.assertEqual(self._crear(nombre), {'auto': 0, 'pendientes': 1})
+        self.assertFalse(AsociacionProducto.objects.exists())
+        self.assertEqual(PendienteProducto.objects.get().pp_texto, nombre)
+
+    def test_ratio_justo_0_8_asocia(self):
+        # 2*coincidencias/total: 8/10, 12/15 y 16/20.
+        casos = (('abcde', 'abcdx'), ('fghijklm', 'fghijkz'), ('nopqrstu12', 'nopqrstu34'))
+        for nombre_producto, texto in casos:
+            with self.subTest(texto=texto):
+                producto = Productos.objects.create(pro_nombre=nombre_producto)
+                self.assertEqual(self._crear(texto), {'auto': 1, 'pendientes': 0})
+                self.assertEqual(AsociacionProducto.objects.get(ap_texto=texto).ap_producto_id, producto.pro_id)
+        self.assertFalse(PendienteProducto.objects.exists())
+
+    def test_ratio_justo_bajo_0_8_queda_pendiente(self):
+        Productos.objects.create(pro_nombre='abcdefghijklmnopqrs12345')
+        self._assert_pendiente('abcdefghijklmnopqrs67890')  # 38/48 = 0,7917
+
+    def test_empate_en_el_maximo_queda_pendiente(self):
+        for nombre in ('abcdx', 'abcdy'):
+            Productos.objects.create(pro_nombre=nombre)
+        self._assert_pendiente('abcdz')  # 0,8 con ambos
+
+    def test_empate_bajo_el_maximo_no_impide_asociar(self):
+        for nombre in ('abcdx', 'abcdy'):
+            Productos.objects.create(pro_nombre=nombre)
+        mejor = Productos.objects.create(pro_nombre='abcdz')
+
+        self.assertEqual(self._crear('abcdz'), {'auto': 1, 'pendientes': 0})
+        self.assertEqual(AsociacionProducto.objects.get().ap_producto_id, mejor.pro_id)
+
+
+class PendientesRangoPrecioTests(TestCase):
+    def _pendiente(self, texto, veces=1):
+        PendienteProducto.objects.create(pp_texto=texto, pp_veces=veces, pp_fecha_ultimo=MOMENTO)
+
+    def _libre(self, nombre, valor):
+        VentasLibres.objects.create(vl_nombre=nombre, vl_valor=valor, vl_fecha_registro=MOMENTO, vl_puesto=1)
+
+    def _listar(self):
+        respuesta = self.client.get(reverse('listar_pendientes'))
+        self.assertEqual(respuesta.status_code, 200)
+        return respuesta.json()
+
+    def _rango(self, texto):
+        fila = next(p for p in self._listar()['pendientes'] if p['texto'] == texto)
+        return fila['precio_min'], fila['precio_max']
+
+    def test_sin_ventas_rango_null_y_contrato_completo(self):
+        self._pendiente('gasa', veces=3)
+        self._libre('gasa grande', 900)
+
+        self.assertEqual(self._listar(), {
+            'pendientes': [{
+                'texto': 'gasa', 'veces': 3, 'ultima': '2026-11-17 12:00', 'precio_min': None, 'precio_max': None,
+            }],
+            'total': 1,
+        })
+
+    def test_un_solo_precio(self):
+        self._pendiente('gasa')
+        self._libre('gasa', 500)
+        self.assertEqual(self._rango('gasa'), (500, 500))
+
+    def test_varios_precios(self):
+        self._pendiente('gasa')
+        for valor in (700, 300, 1500):
+            self._libre('gasa', valor)
+        self.assertEqual(self._rango('gasa'), (300, 1500))
+
+    def test_precio_cero_no_es_null(self):
+        self._pendiente('gasa')
+        self._libre('gasa', 0)
+        self.assertEqual(self._rango('gasa'), (0, 0))
+
+    def test_agrupa_mayusculas_acentos_y_espacios(self):
+        self._pendiente('polera nino')
+        self._libre('  POLERA   Niño ', 2000)
+        self._libre('polera nino', 1500)
+        self._libre('Pólera niño', 2500)
+        self.assertEqual(self._rango('polera nino'), (1500, 2500))
+
+    def test_cada_pendiente_tiene_su_propio_rango(self):
+        self._pendiente('gasa')
+        self._pendiente('curita')
+        self._libre('Gasa', 500)
+        self._libre('curita', 100)
+        self._libre('curita', 200)
+        self.assertEqual(self._rango('gasa'), (500, 500))
+        self.assertEqual(self._rango('curita'), (100, 200))
+
+    def test_dos_consultas_sin_importar_la_cantidad(self):
+        self._pendiente('texto 0')
+        self._libre('texto 0', 100)
+        with self.assertNumQueries(2):
+            self._listar()
+
+        for indice in range(1, 30):
+            self._pendiente(f'texto {indice}')
+            self._libre(f'Texto {indice}', 100)
+        with self.assertNumQueries(2):
+            self.assertEqual(self._listar()['total'], 30)
