@@ -9,7 +9,7 @@ from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from .models import AsociacionProducto, Dueno, PendienteProducto, Productos, Tipo, Ventas, VentasLibres
+from .models import AsociacionProducto, Dueno, PendienteProducto, Prestamo, Productos, Tipo, Ventas, VentasLibres
 
 # Con los settings normales el runner crearía test_<db> en el servidor de producción.
 if settings.DATABASES['default']['ENGINE'] != 'django.db.backends.sqlite3':
@@ -1311,3 +1311,303 @@ class PendientesRangoPrecioTests(TestCase):
             self._libre(f'Texto {indice}', 100)
         with self.assertNumQueries(2):
             self.assertEqual(self._listar()['total'], 30)
+
+
+# ---------------------------------------------------------------------------
+# Préstamos: notas de texto libre pendientes de pago (globales, por día de Chile)
+# ---------------------------------------------------------------------------
+
+AHORA_FIJA = _utc(2026, 12, 9, 2, 30)  # 2026-12-08 23:30 en Chile (verano, -03)
+
+
+def _prestamo(texto='Juan 5000', dia='2026-12-08', puesto=1, pagado_en=None):
+    return Prestamo.objects.create(
+        pr_texto=texto, pr_dia=dia, pr_fecha_registro=AHORA_FIJA, pr_puesto=puesto, pr_pagado_en=pagado_en,
+    )
+
+
+@patch('api_inventario.views._ahora_utc', return_value=AHORA_FIJA)
+class CrearPrestamoTests(TestCase):
+    def _crear(self, cuerpo):
+        return self.client.post(reverse('crear_prestamo'), cuerpo, content_type='application/json')
+
+    def test_crea_con_fecha_del_telefono_con_milisegundos_y_responde_201(self, _ahora):
+        respuesta = self._crear({'texto': 'Juan debe 5000', 'puesto': 2, 'fecha_registro': '2026-12-08T23:30:15.123-03:00'})
+
+        prestamo = Prestamo.objects.get()
+        self.assertEqual(respuesta.status_code, 201)
+        self.assertEqual(respuesta.json(), {
+            'id': prestamo.pr_id, 'texto': 'Juan debe 5000', 'dia': '2026-12-08', 'puesto': 2, 'pagado': False,
+        })
+        self.assertEqual(prestamo.pr_fecha_registro, datetime(2026, 12, 9, 2, 30, 15, 123000, tzinfo=timezone.utc))
+        self.assertIsNone(prestamo.pr_pagado_en)
+
+    def test_dia_es_el_de_chile_y_no_el_de_utc(self, _ahora):
+        casos = (
+            ('2026-12-08T23:30:15.123456-03:00', '2026-12-08'),  # µs; en UTC ya es 09
+            ('2026-12-09T02:30:00Z', '2026-12-08'),              # mismo instante en UTC
+            ('2026-07-15T23:30:00-04:00', '2026-07-15'),         # invierno
+            ('2026-04-05T02:30:00Z', '2026-04-04'),              # 23:30 -03, antes del cambio
+            ('2026-04-05T03:30:00Z', '2026-04-04'),              # 23:30 -04, después del cambio (fin verano)
+            ('2026-09-06T03:30:00Z', '2026-09-05'),              # 23:30 -04, antes del inicio de verano
+            ('2026-09-06T04:30:00Z', '2026-09-06'),              # 01:30 -03, medianoche inexistente
+        )
+        for fecha_registro, dia in casos:
+            with self.subTest(fecha_registro=fecha_registro):
+                respuesta = self._crear({'texto': 'x', 'puesto': 1, 'fecha_registro': fecha_registro})
+                self.assertEqual(respuesta.status_code, 201)
+                self.assertEqual(respuesta.json()['dia'], dia)
+                self.assertEqual(str(Prestamo.objects.get(pr_id=respuesta.json()['id']).pr_dia), dia)
+
+    def test_sin_fecha_registro_usa_la_hora_del_servidor(self, _ahora):
+        respuesta = self._crear({'texto': 'Ana 2000', 'puesto': 1})
+
+        self.assertEqual(respuesta.status_code, 201)
+        self.assertEqual(respuesta.json()['dia'], '2026-12-08')
+        self.assertEqual(Prestamo.objects.get().pr_fecha_registro, AHORA_FIJA)
+
+    def test_reloj_del_telefono_desajustado_usa_la_hora_del_servidor(self, _ahora):
+        respuesta = self._crear({'texto': 'x', 'puesto': 1, 'fecha_registro': '2019-12-31T12:00:00-03:00'})
+
+        self.assertEqual(respuesta.status_code, 201)
+        self.assertEqual(Prestamo.objects.get().pr_fecha_registro, AHORA_FIJA)
+
+    def test_recorta_espacios_de_los_extremos_y_acepta_200_caracteres(self, _ahora):
+        texto = 'a' * 200
+        respuesta = self._crear({'texto': f'  \n{texto} \t', 'puesto': 1})
+
+        self.assertEqual(respuesta.status_code, 201)
+        self.assertEqual(respuesta.json()['texto'], texto)
+        self.assertEqual(Prestamo.objects.get().pr_texto, texto)
+
+    def test_conserva_espacios_y_saltos_internos(self, _ahora):
+        respuesta = self._crear({'texto': ' Juan  5000\nPedro 300 ', 'puesto': 1})
+
+        self.assertEqual(respuesta.json()['texto'], 'Juan  5000\nPedro 300')
+
+    def test_payload_invalido_responde_400_sin_guardar(self, _ahora):
+        validos = {'texto': 'Juan', 'puesto': 1, 'fecha_registro': '2026-12-08T23:30:00-03:00'}
+        invalidos = (
+            {'texto': ''}, {'texto': '   \n '}, {'texto': 'a' * 201}, {'texto': None}, {'texto': 5},
+            {'puesto': 0}, {'puesto': -1}, {'puesto': '1'}, {'puesto': True}, {'puesto': None}, {'puesto': 2147483648},
+            {'fecha_registro': '2026-12-08T23:30:00'}, {'fecha_registro': '2026-12-08'},
+            {'fecha_registro': 'ayer'}, {'fecha_registro': None}, {'fecha_registro': 123},
+        )
+        for cambio in invalidos:
+            with self.subTest(cambio=cambio):
+                respuesta = self._crear({**validos, **cambio})
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertEqual(respuesta.json()['codigo'], 'PAYLOAD_INVALIDO')
+        for faltante in ('texto', 'puesto'):
+            with self.subTest(faltante=faltante):
+                cuerpo = dict(validos)
+                del cuerpo[faltante]
+                self.assertEqual(self._crear(cuerpo).status_code, 400)
+        self.assertEqual(self._crear(['no', 'objeto']).status_code, 400)
+        self.assertFalse(Prestamo.objects.exists())
+
+    def test_mensajes_de_400(self, _ahora):
+        self.assertEqual(self._crear({'texto': ' ', 'puesto': 1}).json(), {
+            'error': 'Texto requerido: entre 1 y 200 caracteres', 'codigo': 'PAYLOAD_INVALIDO',
+        })
+        self.assertEqual(self._crear({'texto': 'x', 'puesto': 0}).json(), {
+            'error': 'Puesto requerido: entero mayor a 0 (máximo 2147483647)', 'codigo': 'PAYLOAD_INVALIDO',
+        })
+        self.assertEqual(self._crear({'texto': 'x', 'puesto': 1, 'fecha_registro': '2026-12-08T23:30:00'}).json(), {
+            'error': 'fecha_registro inválida: ISO 8601 con offset (ej. 2026-11-20T15:30:12-03:00)', 'codigo': 'PAYLOAD_INVALIDO',
+        })
+
+    def test_solo_acepta_post(self, _ahora):
+        self.assertEqual(self.client.get(reverse('crear_prestamo')).status_code, 405)
+
+
+class PrestamosPendientesTests(TestCase):
+    def _listar(self, **params):
+        return self.client.get(reverse('prestamos_pendientes'), params)
+
+    def test_lista_pendientes_del_rango_inclusivo_ordenados_por_dia_e_id(self):
+        fuera_antes = _prestamo('antes', dia='2026-11-30')
+        b = _prestamo('b', dia='2026-12-08', puesto=2)
+        a = _prestamo('a', dia='2026-12-01')
+        c = _prestamo('c', dia='2026-12-08', puesto=3)
+        _prestamo('pagado', dia='2026-12-05', pagado_en=AHORA_FIJA)
+        fuera_despues = _prestamo('despues', dia='2026-12-09')
+
+        respuesta = self._listar(desde='2026-12-01', hasta='2026-12-08')
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json(), {'prestamos': [
+            {'id': a.pr_id, 'texto': 'a', 'dia': '2026-12-01', 'puesto': 1},
+            {'id': b.pr_id, 'texto': 'b', 'dia': '2026-12-08', 'puesto': 2},
+            {'id': c.pr_id, 'texto': 'c', 'dia': '2026-12-08', 'puesto': 3},
+        ]})
+        self.assertNotIn(fuera_antes.pr_id, [p['id'] for p in respuesta.json()['prestamos']])
+        self.assertNotIn(fuera_despues.pr_id, [p['id'] for p in respuesta.json()['prestamos']])
+
+    def test_un_solo_dia_y_sin_pendientes_devuelve_lista_vacia(self):
+        self.assertEqual(self._listar(desde='2026-12-08', hasta='2026-12-08').json(), {'prestamos': []})
+
+    def test_son_globales_sin_filtrar_por_puesto(self):
+        _prestamo(puesto=1)
+        _prestamo(puesto=7)
+
+        self.assertEqual(len(self._listar(desde='2026-12-08', hasta='2026-12-08').json()['prestamos']), 2)
+
+    def test_una_sola_consulta(self):
+        for i in range(5):
+            _prestamo(f'p{i}')
+        with self.assertNumQueries(1):
+            self._listar(desde='2026-12-01', hasta='2026-12-31')
+
+    def test_rango_de_62_dias_es_valido_y_63_no(self):
+        self.assertEqual(self._listar(desde='2026-11-01', hasta='2027-01-01').status_code, 200)  # 62 días
+        respuesta = self._listar(desde='2026-11-01', hasta='2027-01-02')                          # 63 días
+        self.assertEqual(respuesta.status_code, 400)
+        self.assertEqual(respuesta.json(), {'error': 'Rango inválido: máximo 62 días', 'codigo': 'PAYLOAD_INVALIDO'})
+
+    def test_parametros_invalidos_responden_400(self):
+        casos = (
+            {}, {'desde': '2026-12-01'}, {'hasta': '2026-12-01'},
+            {'desde': '2026-12-1x', 'hasta': '2026-12-08'}, {'desde': '2026-12-01', 'hasta': 'mañana'},
+            {'desde': '2026-02-30', 'hasta': '2026-03-01'}, {'desde': '', 'hasta': ''},
+        )
+        for params in casos:
+            with self.subTest(params=params):
+                respuesta = self._listar(**params)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertEqual(respuesta.json(), {
+                    'error': 'desde y hasta requeridos: formato YYYY-MM-DD', 'codigo': 'PAYLOAD_INVALIDO',
+                })
+
+    def test_desde_posterior_a_hasta_responde_400(self):
+        self.assertEqual(self._listar(desde='2026-12-09', hasta='2026-12-08').json(), {
+            'error': 'Rango inválido: desde no puede ser posterior a hasta', 'codigo': 'PAYLOAD_INVALIDO',
+        })
+
+
+@patch('api_inventario.views._ahora_utc', return_value=AHORA_FIJA)
+class PagarPrestamosTests(TestCase):
+    def _pagar(self, cuerpo):
+        return self.client.post(reverse('pagar_prestamos'), cuerpo, content_type='application/json')
+
+    def test_paga_los_pendientes_y_responde_200(self, _ahora):
+        a, b, otro = _prestamo('a'), _prestamo('b'), _prestamo('otro')
+
+        respuesta = self._pagar({'ids': [b.pr_id, a.pr_id]})
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json(), {'pagados': [a.pr_id, b.pr_id], 'ya_pagados': []})
+        self.assertEqual(Prestamo.objects.get(pr_id=a.pr_id).pr_pagado_en, AHORA_FIJA)
+        self.assertIsNone(Prestamo.objects.get(pr_id=otro.pr_id).pr_pagado_en)
+
+    def test_es_idempotente_y_no_pisa_la_fecha_de_pago(self, ahora):
+        antes = _utc(2026, 12, 1, 15, 0)
+        ya = _prestamo('ya', pagado_en=antes)
+        nuevo = _prestamo('nuevo')
+
+        primera = self._pagar({'ids': [ya.pr_id, nuevo.pr_id]})
+        ahora.return_value = _utc(2026, 12, 9, 5, 0)
+        segunda = self._pagar({'ids': [ya.pr_id, nuevo.pr_id]})
+
+        self.assertEqual(primera.json(), {'pagados': [nuevo.pr_id], 'ya_pagados': [ya.pr_id]})
+        self.assertEqual(segunda.status_code, 200)
+        self.assertEqual(segunda.json(), {'pagados': [], 'ya_pagados': [ya.pr_id, nuevo.pr_id]})
+        self.assertEqual(Prestamo.objects.get(pr_id=ya.pr_id).pr_pagado_en, antes)
+        self.assertEqual(Prestamo.objects.get(pr_id=nuevo.pr_id).pr_pagado_en, AHORA_FIJA)
+
+    def test_ids_mixtos_paga_los_existentes_e_ignora_los_inexistentes(self, _ahora):
+        existente = _prestamo()
+
+        respuesta = self._pagar({'ids': [existente.pr_id, 999999]})
+
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json(), {'pagados': [existente.pr_id], 'ya_pagados': []})
+
+    def test_ids_repetidos_cuentan_una_vez(self, _ahora):
+        p = _prestamo()
+
+        self.assertEqual(self._pagar({'ids': [p.pr_id, p.pr_id]}).json(), {'pagados': [p.pr_id], 'ya_pagados': []})
+
+    def test_ningun_id_existe_responde_404(self, _ahora):
+        respuesta = self._pagar({'ids': [999998, 999999]})
+
+        self.assertEqual(respuesta.status_code, 404)
+        self.assertEqual(respuesta.json(), {'error': 'Préstamos no encontrados', 'codigo': 'PRESTAMO_NO_ENCONTRADO'})
+
+    def test_payload_invalido_responde_400_sin_pagar(self, _ahora):
+        p = _prestamo()
+        invalidos = (
+            {}, {'ids': []}, {'ids': None}, {'ids': p.pr_id}, {'ids': str(p.pr_id)},
+            {'ids': [p.pr_id, 0]}, {'ids': [p.pr_id, -1]}, {'ids': [p.pr_id, '2']}, {'ids': [p.pr_id, True]},
+            {'ids': [p.pr_id, 1.5]}, {'ids': [p.pr_id, 2147483648]}, {'ids': list(range(1, 52))},
+            ['no', 'objeto'],
+        )
+        for cuerpo in invalidos:
+            with self.subTest(cuerpo=cuerpo):
+                respuesta = self._pagar(cuerpo)
+                self.assertEqual(respuesta.status_code, 400)
+                self.assertEqual(respuesta.json(), {
+                    'error': 'ids requeridos: lista de 1 a 50 enteros mayores a 0', 'codigo': 'PAYLOAD_INVALIDO',
+                })
+        self.assertIsNone(Prestamo.objects.get().pr_pagado_en)
+
+    def test_acepta_50_ids(self, _ahora):
+        p = _prestamo()
+        self.assertEqual(self._pagar({'ids': [p.pr_id] + list(range(900001, 900050))}).status_code, 200)
+
+
+# ---------------------------------------------------------------------------
+# QA Préstamos: bordes adicionales (límite en caracteres fuera del BMP,
+# medianoche exacta de Chile, flujo completo crear → listar → pagar → listar).
+# ---------------------------------------------------------------------------
+
+@patch('api_inventario.views._ahora_utc', return_value=AHORA_FIJA)
+class QaPrestamosBordesTests(TestCase):
+    def _crear(self, cuerpo):
+        return self.client.post(reverse('crear_prestamo'), cuerpo, content_type='application/json')
+
+    def test_limite_200_cuenta_caracteres_unicode_como_la_app(self, _ahora):
+        doscientos = '😀' * 200   # 200 caracteres, 400 unidades UTF-16
+        self.assertEqual(self._crear({'texto': doscientos, 'puesto': 1}).status_code, 201)
+        self.assertEqual(Prestamo.objects.get().pr_texto, doscientos)
+        self.assertEqual(self._crear({'texto': '😀' * 201, 'puesto': 1}).status_code, 400)
+        self.assertEqual(Prestamo.objects.count(), 1)
+
+    def test_201_brutos_que_tras_recortar_son_200_se_aceptan(self, _ahora):
+        respuesta = self._crear({'texto': ' ' + 'a' * 200, 'puesto': 1})
+        self.assertEqual(respuesta.status_code, 201)
+        self.assertEqual(len(respuesta.json()['texto']), 200)
+
+    def test_medianoche_exacta_de_chile(self, _ahora):
+        casos = (
+            ('2026-12-08T23:59:59.999999-03:00', '2026-12-08'),
+            ('2026-12-09T00:00:00-03:00', '2026-12-09'),
+            ('2026-12-09T02:59:59.999Z', '2026-12-08'),
+            ('2026-12-09T03:00:00Z', '2026-12-09'),
+        )
+        for fecha_registro, dia in casos:
+            with self.subTest(fecha_registro=fecha_registro):
+                respuesta = self._crear({'texto': 'x', 'puesto': 1, 'fecha_registro': fecha_registro})
+                self.assertEqual(respuesta.status_code, 201)
+                self.assertEqual(respuesta.json()['dia'], dia)
+
+    def test_flujo_crear_listar_pagar_listar(self, _ahora):
+        creado = self._crear({'texto': 'Juan 5000', 'puesto': 3, 'fecha_registro': '2026-12-08T10:00:00-03:00'}).json()
+        listar = lambda: self.client.get(reverse('prestamos_pendientes'), {'desde': '2026-12-08', 'hasta': '2026-12-08'})
+        self.assertEqual(listar().json(), {'prestamos': [
+            {'id': creado['id'], 'texto': 'Juan 5000', 'dia': '2026-12-08', 'puesto': 3},
+        ]})
+        pago = self.client.post(reverse('pagar_prestamos'), {'ids': [creado['id']]}, content_type='application/json')
+        self.assertEqual(pago.json(), {'pagados': [creado['id']], 'ya_pagados': []})
+        self.assertEqual(listar().json(), {'prestamos': []})
+
+    def test_todos_ya_pagados_responde_200_no_404(self, _ahora):
+        p = _prestamo(pagado_en=AHORA_FIJA)
+        respuesta = self.client.post(reverse('pagar_prestamos'), {'ids': [p.pr_id]}, content_type='application/json')
+        self.assertEqual(respuesta.status_code, 200)
+        self.assertEqual(respuesta.json(), {'pagados': [], 'ya_pagados': [p.pr_id]})
+
+    def test_rango_bisiesto_y_un_dia(self, _ahora):
+        listar = lambda d, h: self.client.get(reverse('prestamos_pendientes'), {'desde': d, 'hasta': h}).status_code
+        self.assertEqual(listar('2028-02-29', '2028-02-29'), 200)
+        self.assertEqual(listar('2027-02-29', '2027-03-01'), 400)

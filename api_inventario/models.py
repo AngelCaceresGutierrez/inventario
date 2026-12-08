@@ -142,3 +142,18 @@ class PendienteProducto(models.Model):
     class Meta:
         managed = False
         db_table = 'pendientes_producto'
+
+
+class Prestamo(models.Model):
+    """Nota de texto libre pendiente de pago. Global: el puesto es solo dato.
+    pr_dia es el día de Chile del registro (lo calcula el servidor)."""
+    pr_id = models.AutoField(primary_key=True)
+    pr_texto = models.CharField(max_length=200)
+    pr_dia = models.DateField()
+    pr_fecha_registro = models.DateTimeField()
+    pr_puesto = models.IntegerField()
+    pr_pagado_en = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        managed = False
+        db_table = 'prestamos'

@@ -1134,3 +1134,101 @@ def resumen_gerencia(request):
         'ventas_count': len(ventas) + len(libres),
     })
 
+
+# ---------------------------------------------------------------------------
+# Préstamos (ADR-005): notas de texto libre pendientes de pago. Globales; el
+# puesto es solo dato. pr_dia = día de Chile del instante de registro.
+# ---------------------------------------------------------------------------
+
+TEXTO_PRESTAMO_MAXIMO = 200
+RANGO_PENDIENTES_MAXIMO_DIAS = 62
+IDS_PAGO_MAXIMO = 50
+
+
+def _entero_positivo_int4(valor):
+    return _entero_no_negativo(valor) and 0 < valor <= VALOR_MAXIMO_INT4
+
+
+@api_view(['POST'])
+def crear_prestamo(request):
+    if not isinstance(request.data, dict):
+        return _respuesta_invalido('Cuerpo inválido: se espera un objeto JSON')
+    texto = request.data.get('texto')
+    puesto = request.data.get('puesto')
+
+    texto = texto.strip() if isinstance(texto, str) else ''
+    if not 0 < len(texto) <= TEXTO_PRESTAMO_MAXIMO:
+        return _respuesta_invalido(f'Texto requerido: entre 1 y {TEXTO_PRESTAMO_MAXIMO} caracteres')
+    if not _entero_positivo_int4(puesto):
+        return _respuesta_invalido(f'Puesto requerido: entero mayor a 0 (máximo {VALOR_MAXIMO_INT4})')
+    fecha_registro = _fecha_registro(request.data)
+    if fecha_registro is None:
+        return _respuesta_invalido(MENSAJE_FECHA_REGISTRO_INVALIDA)
+
+    try:
+        # Instante aware en UTC, igual que las ventas: la columna TIMESTAMP guarda UTC.
+        prestamo = Prestamo.objects.create(
+            pr_texto=texto,
+            pr_dia=_a_hora_local(fecha_registro).date(),
+            pr_fecha_registro=fecha_registro,
+            pr_puesto=puesto,
+        )
+    except Exception:
+        traceback.print_exc()
+        return Response({'error': 'Error al crear préstamo', 'codigo': 'ERROR_BD'}, status=500)
+
+    return Response({
+        'id': prestamo.pr_id, 'texto': prestamo.pr_texto, 'dia': prestamo.pr_dia.isoformat(),
+        'puesto': prestamo.pr_puesto, 'pagado': False,
+    }, status=201)
+
+
+@api_view(['GET'])
+def prestamos_pendientes(request):
+    """Pendientes con pr_dia en [desde, hasta] (inclusivo), orden día e id."""
+    try:
+        desde, hasta = (
+            datetime.strptime(request.GET.get(nombre, '').strip(), '%Y-%m-%d').date()
+            for nombre in ('desde', 'hasta')
+        )
+    except ValueError:
+        return _respuesta_invalido('desde y hasta requeridos: formato YYYY-MM-DD')
+    if desde > hasta:
+        return _respuesta_invalido('Rango inválido: desde no puede ser posterior a hasta')
+    if (hasta - desde).days + 1 > RANGO_PENDIENTES_MAXIMO_DIAS:
+        return _respuesta_invalido(f'Rango inválido: máximo {RANGO_PENDIENTES_MAXIMO_DIAS} días')
+
+    filas = Prestamo.objects.filter(
+        pr_dia__gte=desde, pr_dia__lte=hasta, pr_pagado_en__isnull=True,
+    ).order_by('pr_dia', 'pr_id').values_list('pr_id', 'pr_texto', 'pr_dia', 'pr_puesto')
+    return Response({'prestamos': [
+        {'id': pr_id, 'texto': texto, 'dia': dia.isoformat(), 'puesto': puesto}
+        for pr_id, texto, dia, puesto in filas
+    ]}, status=200)
+
+
+@api_view(['POST'])
+def pagar_prestamos(request):
+    """Marca pagados los ids pendientes. Idempotente: un préstamo ya pagado
+    conserva su fecha de pago. Ids inexistentes se ignoran; 404 si ninguno existe."""
+    ids = request.data.get('ids') if isinstance(request.data, dict) else None
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= IDS_PAGO_MAXIMO
+            or not all(_entero_positivo_int4(pr_id) for pr_id in ids)):
+        return _respuesta_invalido(f'ids requeridos: lista de 1 a {IDS_PAGO_MAXIMO} enteros mayores a 0')
+
+    try:
+        with transaction.atomic():
+            # Bloquea las filas: dos pagos simultáneos no reportan el mismo id como recién pagado.
+            existentes = dict(
+                Prestamo.objects.select_for_update().filter(pr_id__in=set(ids)).values_list('pr_id', 'pr_pagado_en')
+            )
+            if not existentes:
+                return Response({'error': 'Préstamos no encontrados', 'codigo': 'PRESTAMO_NO_ENCONTRADO'}, status=404)
+            pagados = sorted(pr_id for pr_id, pagado_en in existentes.items() if pagado_en is None)
+            Prestamo.objects.filter(pr_id__in=pagados, pr_pagado_en__isnull=True).update(pr_pagado_en=_ahora_utc())
+    except Exception:
+        traceback.print_exc()
+        return Response({'error': 'Error al pagar préstamos', 'codigo': 'ERROR_BD'}, status=500)
+
+    ya_pagados = sorted(pr_id for pr_id, pagado_en in existentes.items() if pagado_en is not None)
+    return Response({'pagados': pagados, 'ya_pagados': ya_pagados}, status=200)

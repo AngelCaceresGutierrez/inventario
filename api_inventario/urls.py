@@ -33,4 +33,9 @@ urlpatterns = [
     #Estadísticas de gerencia (serie por mes/semana/dia, todos los puestos)
     path('resumen_gerencia/', views.resumen_gerencia, name='resumen_gerencia'),
 
+    #Préstamos: notas pendientes de pago (globales, por día de Chile)
+    path('crear_prestamo/', views.crear_prestamo, name='crear_prestamo'),
+    path('prestamos_pendientes/', views.prestamos_pendientes, name='prestamos_pendientes'),
+    path('pagar_prestamos/', views.pagar_prestamos, name='pagar_prestamos'),
+
 ]
